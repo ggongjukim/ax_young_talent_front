@@ -1,13 +1,31 @@
-import { useState, useRef } from "react";
+import { useRef, useState } from "react";
 import { Button } from "./ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import { Progress } from "./ui/progress";
 import { Textarea } from "./ui/textarea";
 import { RadioGroup, RadioGroupItem } from "./ui/radio-group";
 import { Label } from "./ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "./ui/accordion";
-import { ArrowLeft, Upload, MessageCircle, Bot, User, CheckCircle, FileText, Target, MessageSquare, Edit3, Check } from "lucide-react";
+import {
+  ArrowLeft,
+  Upload,
+  MessageCircle,
+  Bot,
+  User,
+  CheckCircle,
+  FileText,
+  Target,
+  MessageSquare,
+  Edit3,
+  Check,
+} from "lucide-react";
+import {
+  companyDocumentStyles,
+  predefinedFormats,
+  uploadAccepts,
+  wizardQuestions,
+} from "../../lib/mock/wizard";
+import { parseFileToText, SupportedUploadType } from "../../lib/fileParsers";
 
 interface CreatePromptWizardProps {
   onNavigate: (view: string, data?: any) => void;
@@ -18,14 +36,9 @@ interface UploadedFile {
   size: number;
   type: string;
   content: string;
+  format: SupportedUploadType;
+  warnings: string[];
 }
-
-const aiQuestions = [
-  "What specific type of document or content should this prompt generate?",
-  "Who is the target audience for the output?",
-  "What tone should the output have? (formal, casual, persuasive, etc.)?",
-  "Are there any special requirements or constraints I should know about?",
-];
 
 export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
   // Step completion tracking
@@ -41,6 +54,8 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
   const [predefinedFormat, setPredefinedFormat] = useState("");
   const [documentStyle, setDocumentStyle] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isProcessingFile, setIsProcessingFile] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   
   // Step 3: Clarifying Q&A
   const [aiResponses, setAiResponses] = useState<string[]>([]);
@@ -75,24 +90,43 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
   };
 
   // Step 2: Handle file upload
+  const processFile = async (file: File) => {
+    setIsProcessingFile(true);
+    setUploadError(null);
+    setUploadedFile(null);
+    setCompletedSteps(prev => {
+      const newSet = new Set(prev);
+      newSet.delete("step2");
+      return newSet;
+    });
+    try {
+      const parsed = await parseFileToText(file);
+      setUploadedFile({
+        name: file.name,
+        size: file.size,
+        type: file.type,
+        content: parsed.text,
+        format: parsed.type,
+        warnings: parsed.warnings,
+      });
+      completeStep("step2");
+      if (!openSections.includes("step3")) {
+        setOpenSections(prev => [...prev, "step3"]);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "파일을 처리하는 중 알 수 없는 오류가 발생했습니다.";
+      setUploadError(message);
+      setUploadedFile(null);
+    } finally {
+      setIsProcessingFile(false);
+    }
+  };
+
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (file) {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const content = e.target?.result as string;
-        setUploadedFile({
-          name: file.name,
-          size: file.size,
-          type: file.type,
-          content: content,
-        });
-        completeStep("step2");
-        if (!openSections.includes("step3")) {
-          setOpenSections(prev => [...prev, "step3"]);
-        }
-      };
-      reader.readAsText(file);
+      void processFile(file);
+      event.target.value = "";
     }
   };
 
@@ -105,21 +139,7 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
     const files = e.dataTransfer.files;
     if (files.length > 0) {
       const file = files[0];
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const content = e.target?.result as string;
-        setUploadedFile({
-          name: file.name,
-          size: file.size,
-          type: file.type,
-          content: content,
-        });
-        completeStep("step2");
-        if (!openSections.includes("step3")) {
-          setOpenSections(prev => [...prev, "step3"]);
-        }
-      };
-      reader.readAsText(file);
+      void processFile(file);
     }
   };
 
@@ -165,7 +185,7 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
       setAiResponses([...aiResponses, userResponse]);
       setUserResponse("");
       
-      if (currentQuestion < aiQuestions.length - 1) {
+      if (currentQuestion < wizardQuestions.length - 1) {
         setCurrentQuestion(currentQuestion + 1);
       } else {
         completeStep("step3");
@@ -182,21 +202,25 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
     let outputContext = "";
     
     if (outputMethod === "upload" && uploadedFile) {
-      outputContext = `Based on the uploaded sample file: ${uploadedFile.name}`;
+      outputContext = `첨부한 샘플 파일 기준: ${uploadedFile.name}`;
     } else if (outputMethod === "predefined") {
-      outputContext = `Format: ${predefinedFormat}`;
+      const formatLabel = predefinedFormats.find((option) => option.id === predefinedFormat)?.label ?? predefinedFormat;
+      outputContext = `출력 형식: ${formatLabel}`;
     } else if (outputMethod === "company") {
-      outputContext = `Style: ${documentStyle}`;
+      const styleLabel = companyDocumentStyles.find((style) => style.id === documentStyle)?.label ?? documentStyle;
+      outputContext = `문서 스타일: ${styleLabel}`;
     }
 
-    const prompt = `Generate content for: ${purpose}
+    const prompt = `요청 주제: ${purpose}
 
 ${outputContext}
 
-Context from clarifying questions:
-${aiResponses.map((response, i) => `${aiQuestions[i]}: ${response}`).join('\n')}
+추가 질문 응답:
+${aiResponses
+      .map((response, i) => `${wizardQuestions[i]?.text ?? ""}: ${response}`)
+      .join("\n")}
 
-Please ensure the output is well-structured, clear, and meets the specified requirements.`;
+위 정보에 맞춰 구조화되고 명확한 결과물을 작성하세요.`;
     
     setGeneratedPrompt(prompt);
     completeStep("step4");
@@ -212,11 +236,11 @@ Please ensure the output is well-structured, clear, and meets the specified requ
         {/* Header */}
         <div className="mb-8">
           <Button variant="ghost" onClick={() => onNavigate('home')} className="mb-4">
-            <ArrowLeft className="h-4 w-4 mr-2" /> Back to Home
+            <ArrowLeft className="h-4 w-4 mr-2" /> 홈으로 돌아가기
           </Button>
-          <h1>Create New Prompt</h1>
+          <h1>새 프롬프트 만들기</h1>
           <p className="text-muted-foreground mb-4">
-            Complete each section below to build your custom prompt
+            아래 각 섹션을 완료해 맞춤형 프롬프트를 구성하세요.
           </p>
           <Progress value={progress} className="h-2" />
         </div>
@@ -244,18 +268,18 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   )}
                 </div>
                 <div className="text-left">
-                  <h3>Step 1: Purpose & Context</h3>
+                  <h3>1단계: 목적과 배경</h3>
                   <p className="text-sm text-muted-foreground">
-                    {completedSteps.has("step1") ? "Completed" : "Describe what you want your prompt to accomplish"}
+                    {completedSteps.has("step1") ? "완료됨" : "프롬프트로 달성하려는 목표를 작성하세요."}
                   </p>
                 </div>
               </div>
             </AccordionTrigger>
             <AccordionContent className="px-6 pb-6">
               <div className="space-y-4">
-                <Label>What is the purpose of your prompt?</Label>
+                <Label>프롬프트의 목적은 무엇인가요?</Label>
                 <Textarea
-                  placeholder="Example: Generate professional email responses to customer inquiries..."
+                  placeholder="예: 고객 문의에 대한 전문적인 이메일 답장을 작성하세요..."
                   value={purpose}
                   onChange={(e) => setPurpose(e.target.value)}
                   onBlur={handlePurposeComplete}
@@ -263,7 +287,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 />
                 {purpose.trim() && (
                   <div className="text-sm text-muted-foreground">
-                    ✓ Purpose defined - you can now proceed to Step 2
+                    ✓ 목적이 정의되었습니다. 2단계로 진행하세요.
                   </div>
                 )}
               </div>
@@ -286,9 +310,9 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   )}
                 </div>
                 <div className="text-left">
-                  <h3>Step 2: Desired Output</h3>
+                  <h3>2단계: 원하는 출력</h3>
                   <p className="text-sm text-muted-foreground">
-                    {completedSteps.has("step2") ? "Completed" : "Specify the format and style of your desired output"}
+                    {completedSteps.has("step2") ? "완료됨" : "원하는 출력 형식과 스타일을 지정하세요."}
                   </p>
                 </div>
               </div>
@@ -296,26 +320,26 @@ Please ensure the output is well-structured, clear, and meets the specified requ
             <AccordionContent className="px-6 pb-6">
               <div className="space-y-6">
                 <div>
-                  <Label className="mb-3 block">Choose output method:</Label>
+                  <Label className="mb-3 block">출력 방식을 선택하세요:</Label>
                   <RadioGroup value={outputMethod} onValueChange={handleOutputMethodChange}>
                     <div className="space-y-3">
                       <div className="flex items-center space-x-2">
                         <RadioGroupItem value="upload" id="upload" />
                         <Label htmlFor="upload" className="flex items-center space-x-2 cursor-pointer">
                           <Upload className="h-4 w-4" />
-                          <span>Upload sample file</span>
+                          <span>샘플 파일 업로드</span>
                         </Label>
                       </div>
                       <div className="flex items-center space-x-2">
                         <RadioGroupItem value="predefined" id="predefined" />
                         <Label htmlFor="predefined" className="cursor-pointer">
-                          Choose from predefined options
+                          기본 옵션에서 선택
                         </Label>
                       </div>
                       <div className="flex items-center space-x-2">
                         <RadioGroupItem value="company" id="company" />
                         <Label htmlFor="company" className="cursor-pointer">
-                          Select from company's standard document style
+                          회사 표준 문서 스타일 선택
                         </Label>
                       </div>
                     </div>
@@ -329,7 +353,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                       ref={fileInputRef}
                       type="file"
                       onChange={handleFileUpload}
-                      accept=".txt,.doc,.docx,.pdf"
+                      accept={[...uploadAccepts.extensions, ...uploadAccepts.mimeTypes].join(",")}
                       className="hidden"
                     />
                     {!uploadedFile ? (
@@ -341,11 +365,21 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                       >
                         <Upload className="h-8 w-8 mx-auto mb-2 text-muted-foreground" />
                         <p className="text-sm text-muted-foreground">
-                          Drag and drop a sample file here, or click to browse
+                          샘플 파일을 끌어다 놓거나 클릭해서 업로드하세요.
                         </p>
                         <p className="text-xs text-muted-foreground mt-1">
-                          Supported formats: .txt, .doc, .docx, .pdf
+                          지원 형식: .txt, .doc, .docx, .pdf
                         </p>
+                        {isProcessingFile && (
+                          <p className="text-xs text-muted-foreground mt-3" aria-live="polite">
+                            파일을 처리하는 중입니다...
+                          </p>
+                        )}
+                        {uploadError && (
+                          <p className="text-xs text-red-500 mt-3" role="alert">
+                            {uploadError}
+                          </p>
+                        )}
                       </div>
                     ) : (
                       <div className="bg-muted rounded-lg p-4">
@@ -355,7 +389,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                             <div>
                               <p className="text-sm">{uploadedFile.name}</p>
                               <p className="text-xs text-muted-foreground">
-                                {(uploadedFile.size / 1024).toFixed(1)} KB
+                                {(uploadedFile.size / 1024).toFixed(1)} KB · {uploadedFile.format.toUpperCase()}
                               </p>
                             </div>
                           </div>
@@ -364,6 +398,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                             size="sm"
                             onClick={() => {
                               setUploadedFile(null);
+                              setUploadError(null);
                               setCompletedSteps(prev => {
                                 const newSet = new Set(prev);
                                 newSet.delete("step2");
@@ -371,9 +406,16 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                               });
                             }}
                           >
-                            Remove
+                            제거
                           </Button>
                         </div>
+                        {uploadedFile.warnings.length > 0 && (
+                          <div className="mt-3 text-xs text-muted-foreground space-y-1">
+                            {uploadedFile.warnings.map((warning, index) => (
+                              <p key={index}>⚠ {warning}</p>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -382,25 +424,17 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 {/* Predefined Options */}
                 {outputMethod === "predefined" && (
                   <div>
-                    <Label className="text-sm mb-2 block">Choose format:</Label>
+                    <Label className="text-sm mb-2 block">출력 형식 선택:</Label>
                     <RadioGroup value={predefinedFormat} onValueChange={handlePredefinedFormatChange}>
                       <div className="space-y-2">
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="email" id="email" />
-                          <Label htmlFor="email" className="cursor-pointer">Email</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="report" id="report" />
-                          <Label htmlFor="report" className="cursor-pointer">Report</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="summary" id="summary" />
-                          <Label htmlFor="summary" className="cursor-pointer">Summary</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="presentation" id="presentation" />
-                          <Label htmlFor="presentation" className="cursor-pointer">Presentation</Label>
-                        </div>
+                        {predefinedFormats.map((option) => (
+                          <div key={option.id} className="flex items-center space-x-2">
+                            <RadioGroupItem value={option.id} id={option.id} />
+                            <Label htmlFor={option.id} className="cursor-pointer">
+                              {option.label}
+                            </Label>
+                          </div>
+                        ))}
                       </div>
                     </RadioGroup>
                   </div>
@@ -409,17 +443,17 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 {/* Company Standards */}
                 {outputMethod === "company" && (
                   <div>
-                    <Label htmlFor="style-select" className="text-sm mb-2 block">Document style:</Label>
+                    <Label htmlFor="style-select" className="text-sm mb-2 block">문서 스타일:</Label>
                     <Select value={documentStyle} onValueChange={handleDocumentStyleChange}>
                       <SelectTrigger>
-                        <SelectValue placeholder="Select document style" />
+                        <SelectValue placeholder="문서 스타일을 선택하세요" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="professional">Professional Report</SelectItem>
-                        <SelectItem value="technical">Technical Documentation</SelectItem>
-                        <SelectItem value="marketing">Marketing Copy</SelectItem>
-                        <SelectItem value="internal">Internal Memo</SelectItem>
-                        <SelectItem value="executive">Executive Summary</SelectItem>
+                        {companyDocumentStyles.map((style) => (
+                          <SelectItem key={style.id} value={style.id}>
+                            {style.label}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                   </div>
@@ -427,7 +461,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
 
                 {completedSteps.has("step2") && (
                   <div className="text-sm text-muted-foreground">
-                    ✓ Output format selected - you can now proceed to Step 3
+                    ✓ 출력 방식이 선택되었습니다. 3단계로 진행하세요.
                   </div>
                 )}
               </div>
@@ -450,9 +484,9 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   )}
                 </div>
                 <div className="text-left">
-                  <h3>Step 3: Clarifying Q&A</h3>
+                  <h3>3단계: 추가 질문</h3>
                   <p className="text-sm text-muted-foreground">
-                    {completedSteps.has("step3") ? "All questions answered" : "Answer AI questions to refine your prompt"}
+                    {completedSteps.has("step3") ? "모든 질문에 응답했습니다." : "AI 질문에 답해 프롬프트를 구체화하세요."}
                   </p>
                 </div>
               </div>
@@ -467,7 +501,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                         <Bot className="h-4 w-4 text-primary" />
                       </div>
                       <div className="flex-1 bg-muted rounded-lg p-3">
-                        <p className="text-sm">{aiQuestions[index]}</p>
+                        <p className="text-sm">{wizardQuestions[index]?.text}</p>
                       </div>
                     </div>
                     <div className="flex items-start space-x-3 justify-end">
@@ -482,19 +516,19 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 ))}
 
                 {/* Current question */}
-                {currentQuestion < aiQuestions.length && !completedSteps.has("step3") && (
+                {currentQuestion < wizardQuestions.length && !completedSteps.has("step3") && (
                   <div className="space-y-3">
                     <div className="flex items-start space-x-3">
                       <div className="w-8 h-8 bg-primary/10 rounded-full flex items-center justify-center flex-shrink-0">
                         <Bot className="h-4 w-4 text-primary" />
                       </div>
                       <div className="flex-1 bg-muted rounded-lg p-3">
-                        <p className="text-sm">{aiQuestions[currentQuestion]}</p>
+                        <p className="text-sm">{wizardQuestions[currentQuestion]?.text}</p>
                       </div>
                     </div>
                     <div className="flex items-end space-x-3">
                       <Textarea
-                        placeholder="Enter your response..."
+                        placeholder="답변을 입력하세요..."
                         value={userResponse}
                         onChange={(e) => setUserResponse(e.target.value)}
                         className="flex-1"
@@ -513,8 +547,8 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                     <div className="w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-2">
                       <CheckCircle className="h-6 w-6 text-green-600" />
                     </div>
-                    <p className="text-sm text-muted-foreground">All questions answered!</p>
-                    <p className="text-sm text-muted-foreground mt-1">✓ You can now proceed to Step 4</p>
+                    <p className="text-sm text-muted-foreground">모든 질문에 답했습니다!</p>
+                    <p className="text-sm text-muted-foreground mt-1">✓ 이제 4단계로 이동하세요.</p>
                   </div>
                 )}
               </div>
@@ -537,9 +571,9 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   )}
                 </div>
                 <div className="text-left">
-                  <h3>Step 4: Final Prompt</h3>
+                  <h3>4단계: 최종 프롬프트</h3>
                   <p className="text-sm text-muted-foreground">
-                    {completedSteps.has("step4") ? "Prompt ready for use" : "Review and edit your generated prompt"}
+                    {completedSteps.has("step4") ? "프롬프트가 준비되었습니다." : "생성된 프롬프트를 검토하고 수정하세요."}
                   </p>
                 </div>
               </div>
@@ -549,7 +583,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 {generatedPrompt ? (
                   <>
                     <div className="flex items-center justify-between">
-                      <Label>Your Generated Prompt</Label>
+                      <Label>생성된 프롬프트</Label>
                       <Button
                         variant="outline"
                         size="sm"
@@ -558,12 +592,12 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                         {isEditingPrompt ? (
                           <>
                             <Check className="h-4 w-4 mr-2" />
-                            Done Editing
+                            편집 완료
                           </>
                         ) : (
                           <>
                             <Edit3 className="h-4 w-4 mr-2" />
-                            Edit
+                            편집
                           </>
                         )}
                       </Button>
@@ -576,17 +610,17 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                     />
                     <div className="flex justify-end space-x-2">
                       <Button variant="outline" onClick={() => onNavigate('home')}>
-                        Save Prompt
+                        프롬프트 저장
                       </Button>
                       <Button onClick={handleAcceptPrompt}>
-                        Accept & Test Prompt
+                        승인하고 테스트하기
                       </Button>
                     </div>
                   </>
                 ) : (
                   <div className="text-center py-8 text-muted-foreground">
                     <Edit3 className="h-8 w-8 mx-auto mb-2" />
-                    <p>Complete the previous steps to generate your prompt</p>
+                    <p>이전 단계를 완료하면 프롬프트가 생성됩니다.</p>
                   </div>
                 )}
               </div>
