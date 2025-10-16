@@ -1,13 +1,32 @@
-import { useState, useRef } from "react";
+import { useRef, useState, useEffect } from "react";
 import { Button } from "./ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import { Progress } from "./ui/progress";
 import { Textarea } from "./ui/textarea";
 import { RadioGroup, RadioGroupItem } from "./ui/radio-group";
 import { Label } from "./ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "./ui/accordion";
-import { ArrowLeft, Upload, MessageCircle, Bot, User, CheckCircle, FileText, Target, MessageSquare, Edit3, Check } from "lucide-react";
+import {
+  ArrowLeft,
+  Upload,
+  MessageCircle,
+  Bot,
+  User,
+  CheckCircle,
+  FileText,
+  Target,
+  MessageSquare,
+  Edit3,
+  Check,
+  X,
+} from "lucide-react";
+import {
+  companyDocumentStyles,
+  predefinedFormats,
+  uploadAccepts,
+} from "../../lib/mock/wizard";
+import { parseFileToText, SupportedUploadType } from "../../lib/fileParsers";
+import { promptMateAI } from "../../lib/ai/openai-client";
 
 interface CreatePromptWizardProps {
   onNavigate: (view: string, data?: any) => void;
@@ -18,14 +37,11 @@ interface UploadedFile {
   size: number;
   type: string;
   content: string;
+  format: SupportedUploadType;
+  warnings: string[];
+  imageData?: string;
+  structuredData?: any; // WBS data for Excel files
 }
-
-const aiQuestions = [
-  "What specific type of document or content should this prompt generate?",
-  "Who is the target audience for the output?",
-  "What tone should the output have? (formal, casual, persuasive, etc.)?",
-  "Are there any special requirements or constraints I should know about?",
-];
 
 export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
   // Step completion tracking
@@ -38,18 +54,33 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
   // Step 2: Desired Output
   const [outputMethod, setOutputMethod] = useState("");
   const [uploadedFile, setUploadedFile] = useState<UploadedFile | null>(null);
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
+  const [sampleFile, setSampleFile] = useState<UploadedFile | null>(null);
+  const [templateFile, setTemplateFile] = useState<UploadedFile | null>(null);
   const [predefinedFormat, setPredefinedFormat] = useState("");
   const [documentStyle, setDocumentStyle] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const sampleFileInputRef = useRef<HTMLInputElement>(null);
+  const templateFileInputRef = useRef<HTMLInputElement>(null);
+  const [isProcessingFile, setIsProcessingFile] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   
   // Step 3: Clarifying Q&A
   const [aiResponses, setAiResponses] = useState<string[]>([]);
   const [currentQuestion, setCurrentQuestion] = useState(0);
   const [userResponse, setUserResponse] = useState("");
+  const [aiQuestions, setAiQuestions] = useState<{id: string, text: string}[]>([]);
+  const [isLoadingQuestions, setIsLoadingQuestions] = useState(false);
+  const [isGeneratingPrompt, setIsGeneratingPrompt] = useState(false);
   
   // Step 4: Final Prompt
   const [generatedPrompt, setGeneratedPrompt] = useState("");
   const [isEditingPrompt, setIsEditingPrompt] = useState(false);
+
+  // Step 5: Prompt Execution
+  const [executionResult, setExecutionResult] = useState("");
+  const [isExecutingPrompt, setIsExecutingPrompt] = useState(false);
+  const [showExecutionResult, setShowExecutionResult] = useState(false);
 
   // Calculate progress based on completed steps
   const progress = (completedSteps.size / 4) * 100;
@@ -75,24 +106,201 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
   };
 
   // Step 2: Handle file upload
-  const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const content = e.target?.result as string;
-        setUploadedFile({
-          name: file.name,
-          size: file.size,
-          type: file.type,
-          content: content,
-        });
+  const processFile = async (file: File) => {
+    setIsProcessingFile(true);
+    setUploadError(null);
+    setUploadedFile(null);
+    setCompletedSteps(prev => {
+      const newSet = new Set(prev);
+      newSet.delete("step2");
+      return newSet;
+    });
+    try {
+      const parsed = await parseFileToText(file);
+      const newFile: UploadedFile = {
+        name: file.name,
+        size: file.size,
+        type: file.type,
+        content: parsed.text,
+        format: parsed.type,
+        warnings: parsed.warnings,
+        imageData: parsed.imageData,
+        structuredData: parsed.structuredData,
+      };
+
+      // Support multiple files
+      setUploadedFiles(prev => {
+        const updatedFiles = [...prev, newFile];
+
+        // For backward compatibility, set the first file as uploadedFile
+        if (prev.length === 0) {
+          setUploadedFile(newFile);
+        }
+
+        return updatedFiles;
+      });
+      completeStep("step2");
+      if (!openSections.includes("step3")) {
+        setOpenSections(prev => [...prev, "step3"]);
+      }
+      // Generate AI questions when file upload is completed
+      loadAIQuestions();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "파일을 처리하는 중 알 수 없는 오류가 발생했습니다.";
+      setUploadError(message);
+    } finally {
+      setIsProcessingFile(false);
+    }
+  };
+
+  // Process sample file
+  const processSampleFile = async (file: File) => {
+    console.log('🔍 [Sample File] Processing started:', file.name, file.type, file.size);
+    setIsProcessingFile(true);
+    setUploadError(null);
+    try {
+      console.log('📄 [Sample File] Parsing file...');
+      const parsed = await parseFileToText(file);
+      console.log('✅ [Sample File] Parse successful:', parsed);
+
+      const newFile: UploadedFile = {
+        name: file.name,
+        size: file.size,
+        type: file.type,
+        content: parsed.text,
+        format: parsed.type,
+        warnings: parsed.warnings,
+        imageData: parsed.imageData,
+        structuredData: parsed.structuredData,
+      };
+      setSampleFile(newFile);
+      console.log('✅ [Sample File] Successfully processed');
+
+      // Check completion with the new file (since state update is async)
+      if (templateFile && newFile) {
+        console.log('🔄 [Sample File] Both files ready, triggering step completion');
         completeStep("step2");
         if (!openSections.includes("step3")) {
           setOpenSections(prev => [...prev, "step3"]);
         }
+        console.log('🚀 [Sample File] About to call loadAIQuestions');
+        loadAIQuestions();
+      }
+    } catch (error) {
+      console.error('❌ [Sample File] Processing error:', error);
+      const message = error instanceof Error ? error.message : "파일을 처리하는 중 알 수 없는 오류가 발생했습니다.";
+      setUploadError(message);
+    } finally {
+      setIsProcessingFile(false);
+    }
+  };
+
+  // Process template file
+  const processTemplateFile = async (file: File) => {
+    console.log('🎯 [Template File] Processing started:', file.name, file.type, file.size);
+    setIsProcessingFile(true);
+    setUploadError(null);
+    try {
+      console.log('📄 [Template File] Parsing file...');
+      const parsed = await parseFileToText(file);
+      console.log('✅ [Template File] Parse successful:', parsed);
+
+      const newFile: UploadedFile = {
+        name: file.name,
+        size: file.size,
+        type: file.type,
+        content: parsed.text,
+        format: parsed.type,
+        warnings: parsed.warnings,
+        imageData: parsed.imageData,
+        structuredData: parsed.structuredData,
       };
-      reader.readAsText(file);
+      setTemplateFile(newFile);
+      console.log('✅ [Template File] Successfully processed');
+
+      // Check completion with the new file (since state update is async)
+      if (sampleFile && newFile) {
+        console.log('🔄 [Template File] Both files ready, triggering step completion');
+        completeStep("step2");
+        if (!openSections.includes("step3")) {
+          setOpenSections(prev => [...prev, "step3"]);
+        }
+        console.log('🚀 [Template File] About to call loadAIQuestions');
+        loadAIQuestions();
+      }
+    } catch (error) {
+      console.error('❌ [Template File] Processing error:', error);
+      const message = error instanceof Error ? error.message : "파일을 처리하는 중 알 수 없는 오류가 발생했습니다.";
+      setUploadError(message);
+    } finally {
+      setIsProcessingFile(false);
+    }
+  };
+
+  // Check if step 2 should be completed
+  const checkStepCompletion = () => {
+    console.log('🔍 [Wizard] checkStepCompletion called');
+    console.log('📂 [Wizard] Sample file exists:', !!sampleFile, sampleFile?.name);
+    console.log('📂 [Wizard] Template file exists:', !!templateFile, templateFile?.name);
+    console.log('📋 [Wizard] Current purpose:', purpose);
+    console.log('🎯 [Wizard] Current outputMethod:', outputMethod);
+
+    if (sampleFile && templateFile) {
+      console.log('✅ [Wizard] Both files present, completing step 2');
+      completeStep("step2");
+      if (!openSections.includes("step3")) {
+        setOpenSections(prev => [...prev, "step3"]);
+      }
+      console.log('🚀 [Wizard] About to call loadAIQuestions');
+      loadAIQuestions();
+    } else {
+      console.log('⏸️ [Wizard] Not both files present, skipping step completion');
+    }
+  };
+
+  // Remove file from the list
+  const removeFile = (index: number) => {
+    setUploadedFiles(prev => {
+      const newFiles = prev.filter((_, i) => i !== index);
+
+      // Update uploadedFile for backward compatibility
+      if (index === 0) {
+        setUploadedFile(newFiles.length > 0 ? newFiles[0] : null);
+      }
+
+      if (newFiles.length === 0) {
+        setCompletedSteps(prev => {
+          const newSet = new Set(prev);
+          newSet.delete("step2");
+          return newSet;
+        });
+      }
+
+      return newFiles;
+    });
+  };
+
+  const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (file) {
+      void processFile(file);
+      event.target.value = "";
+    }
+  };
+
+  const handleSampleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (file) {
+      void processSampleFile(file);
+      event.target.value = "";
+    }
+  };
+
+  const handleTemplateFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (file) {
+      void processTemplateFile(file);
+      event.target.value = "";
     }
   };
 
@@ -105,21 +313,7 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
     const files = e.dataTransfer.files;
     if (files.length > 0) {
       const file = files[0];
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const content = e.target?.result as string;
-        setUploadedFile({
-          name: file.name,
-          size: file.size,
-          type: file.type,
-          content: content,
-        });
-        completeStep("step2");
-        if (!openSections.includes("step3")) {
-          setOpenSections(prev => [...prev, "step3"]);
-        }
-      };
-      reader.readAsText(file);
+      void processFile(file);
     }
   };
 
@@ -131,11 +325,19 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
       if (!openSections.includes("step3")) {
         setOpenSections(prev => [...prev, "step3"]);
       }
+      loadAIQuestions();
     } else if (method === "company" && documentStyle) {
       completeStep("step2");
       if (!openSections.includes("step3")) {
         setOpenSections(prev => [...prev, "step3"]);
       }
+      loadAIQuestions();
+    } else if (method === "upload" && uploadedFile) {
+      completeStep("step2");
+      if (!openSections.includes("step3")) {
+        setOpenSections(prev => [...prev, "step3"]);
+      }
+      loadAIQuestions();
     }
   };
 
@@ -146,6 +348,8 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
       if (!openSections.includes("step3")) {
         setOpenSections(prev => [...prev, "step3"]);
       }
+      // Generate AI questions when step 2 is completed
+      loadAIQuestions();
     }
   };
 
@@ -156,20 +360,64 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
       if (!openSections.includes("step3")) {
         setOpenSections(prev => [...prev, "step3"]);
       }
+      // Generate AI questions when step 2 is completed
+      loadAIQuestions();
     }
   };
+
+  // Load AI-generated questions when step 2 is completed
+  const loadAIQuestions = async () => {
+    console.log('🚀 [Wizard] loadAIQuestions called');
+    console.log('📋 [Wizard] Purpose:', purpose);
+    console.log('🎯 [Wizard] Output method:', outputMethod);
+    console.log('📂 [Wizard] Sample file:', sampleFile?.name);
+    console.log('📂 [Wizard] Template file:', templateFile?.name);
+
+    if (!purpose.trim() || !outputMethod) {
+      console.log('⏸️ [Wizard] Skipping AI questions - missing purpose or outputMethod');
+      return;
+    }
+
+    console.log('🚀 [Wizard] Loading AI questions...');
+
+    setIsLoadingQuestions(true);
+    try {
+      const questions = await promptMateAI.generateQuestions(purpose, outputMethod);
+      setAiQuestions(questions);
+      console.log('✅ [Wizard] AI questions loaded successfully:', questions);
+    } catch (error) {
+      console.error('❌ [Wizard] Failed to load AI questions:', error);
+      // Fallback to mock questions
+      setAiQuestions([
+        { id: "document-type", text: "이 프롬프트가 생성해야 하는 문서나 콘텐츠 유형은 무엇인가요?" },
+        { id: "audience", text: "결과물을 사용할 대상은 누구인가요?" },
+        { id: "tone", text: "원하는 톤은 무엇인가요? (격식체, 캐주얼, 설득 등)" },
+        { id: "constraints", text: "알려야 할 특별한 요구 사항이나 제약이 있나요?" }
+      ]);
+      console.log('🔄 [Wizard] Using fallback mock questions');
+    } finally {
+      setIsLoadingQuestions(false);
+    }
+  };
+
+  // Load AI questions when step 2 is completed
+  useEffect(() => {
+    if (completedSteps.has("step2") && aiQuestions.length === 0 && !isLoadingQuestions) {
+      loadAIQuestions();
+    }
+  }, [completedSteps, purpose, outputMethod]);
 
   // Step 3: Handle AI Q&A
   const handleAiResponse = () => {
     if (userResponse.trim()) {
       setAiResponses([...aiResponses, userResponse]);
       setUserResponse("");
-      
+
       if (currentQuestion < aiQuestions.length - 1) {
         setCurrentQuestion(currentQuestion + 1);
       } else {
         completeStep("step3");
-        generatePrompt();
+        generateAIPrompt();
         if (!openSections.includes("step4")) {
           setOpenSections(prev => [...prev, "step4"]);
         }
@@ -177,34 +425,111 @@ export function CreatePromptWizard({ onNavigate }: CreatePromptWizardProps) {
     }
   };
 
-  // Generate the final prompt
-  const generatePrompt = () => {
+  // Generate AI-powered prompt
+  const generateAIPrompt = async () => {
+    console.log('🚀 [Wizard] Starting AI prompt generation...');
+    setIsGeneratingPrompt(true);
+
+    try {
+      let outputDetails = "";
+
+      if (outputMethod === "upload" && uploadedFile) {
+        outputDetails = `첨부한 샘플 파일 기준: ${uploadedFile.name}`;
+      } else if (outputMethod === "predefined") {
+        const formatLabel = predefinedFormats.find((option) => option.id === predefinedFormat)?.label ?? predefinedFormat;
+        outputDetails = `출력 형식: ${formatLabel}`;
+      } else if (outputMethod === "company") {
+        const styleLabel = companyDocumentStyles.find((style) => style.id === documentStyle)?.label ?? documentStyle;
+        outputDetails = `문서 스타일: ${styleLabel}`;
+      }
+
+      const context = {
+        purpose,
+        outputMethod: outputMethod as 'upload' | 'predefined' | 'company' | '',
+        outputDetails,
+        userResponses: aiResponses,
+        uploadedFile: sampleFile || uploadedFile,
+        uploadedFiles: sampleFile && templateFile ? [sampleFile, templateFile] : uploadedFiles,
+        sampleFile,
+        templateFile
+      };
+
+      console.log('📊 [Wizard] Prompt context:', context);
+      console.log('💭 [Wizard] User responses:', aiResponses);
+
+      const aiPrompt = await promptMateAI.generatePrompt(context);
+      setGeneratedPrompt(aiPrompt);
+      console.log('✅ [Wizard] AI prompt generated successfully');
+
+    } catch (error) {
+      console.error('❌ [Wizard] Failed to generate AI prompt:', error);
+      console.log('🔄 [Wizard] Falling back to manual prompt generation');
+      // Fallback to manual prompt generation
+      generateFallbackPrompt();
+    } finally {
+      setIsGeneratingPrompt(false);
+      completeStep("step4");
+    }
+  };
+
+  // Fallback prompt generation (original logic)
+  const generateFallbackPrompt = () => {
     let outputContext = "";
-    
+
     if (outputMethod === "upload" && uploadedFile) {
-      outputContext = `Based on the uploaded sample file: ${uploadedFile.name}`;
+      outputContext = `첨부한 샘플 파일 기준: ${uploadedFile.name}`;
     } else if (outputMethod === "predefined") {
-      outputContext = `Format: ${predefinedFormat}`;
+      const formatLabel = predefinedFormats.find((option) => option.id === predefinedFormat)?.label ?? predefinedFormat;
+      outputContext = `출력 형식: ${formatLabel}`;
     } else if (outputMethod === "company") {
-      outputContext = `Style: ${documentStyle}`;
+      const styleLabel = companyDocumentStyles.find((style) => style.id === documentStyle)?.label ?? documentStyle;
+      outputContext = `문서 스타일: ${styleLabel}`;
     }
 
-    const prompt = `Generate content for: ${purpose}
+    const prompt = `요청 주제: ${purpose}
 
 ${outputContext}
 
-Context from clarifying questions:
-${aiResponses.map((response, i) => `${aiQuestions[i]}: ${response}`).join('\n')}
+추가 질문 응답:
+${aiResponses
+      .map((response, i) => `${aiQuestions[i]?.text ?? ""}: ${response}`)
+      .join("\n")}
 
-Please ensure the output is well-structured, clear, and meets the specified requirements.`;
-    
+위 정보에 맞춰 구조화되고 명확한 결과물을 작성하세요.`;
+
     setGeneratedPrompt(prompt);
-    completeStep("step4");
   };
 
-  const handleAcceptPrompt = () => {
-    onNavigate('feedback', { prompt: generatedPrompt });
+  const handleAcceptPrompt = async () => {
+    if (!generatedPrompt.trim()) {
+      console.warn('No prompt to execute');
+      return;
+    }
+
+    console.log('🚀 [Wizard] Starting prompt execution...');
+    console.log('🖼️ [Wizard] Has uploaded image:', !!uploadedFile?.imageData);
+    setIsExecutingPrompt(true);
+
+    try {
+      const result = await promptMateAI.executePrompt(generatedPrompt, uploadedFile?.imageData);
+      console.log('✅ [Wizard] Prompt executed successfully');
+
+      // Navigate to FeedbackPage with prompt and AI result
+      onNavigate('feedback', {
+        prompt: generatedPrompt,
+        aiResult: result.text,
+        aiImageUrl: result.imageUrl,
+        uploadedFile: uploadedFile
+      });
+    } catch (error) {
+      console.error('❌ [Wizard] Failed to execute prompt:', error);
+      setExecutionResult(`오류가 발생했습니다: ${error instanceof Error ? error.message : '알 수 없는 오류'}`);
+      setShowExecutionResult(true);
+    } finally {
+      setIsExecutingPrompt(false);
+    }
   };
+
 
   return (
     <div className="flex-1 overflow-auto">
@@ -212,11 +537,11 @@ Please ensure the output is well-structured, clear, and meets the specified requ
         {/* Header */}
         <div className="mb-8">
           <Button variant="ghost" onClick={() => onNavigate('home')} className="mb-4">
-            <ArrowLeft className="h-4 w-4 mr-2" /> Back to Home
+            <ArrowLeft className="h-4 w-4 mr-2" /> 홈으로 돌아가기
           </Button>
-          <h1>Create New Prompt</h1>
+          <h1>새 프롬프트 만들기</h1>
           <p className="text-muted-foreground mb-4">
-            Complete each section below to build your custom prompt
+            아래 각 섹션을 완료해 맞춤형 프롬프트를 구성하세요.
           </p>
           <Progress value={progress} className="h-2" />
         </div>
@@ -244,18 +569,18 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   )}
                 </div>
                 <div className="text-left">
-                  <h3>Step 1: Purpose & Context</h3>
+                  <h3>1단계: 목적과 배경</h3>
                   <p className="text-sm text-muted-foreground">
-                    {completedSteps.has("step1") ? "Completed" : "Describe what you want your prompt to accomplish"}
+                    {completedSteps.has("step1") ? "완료됨" : "프롬프트로 달성하려는 목표를 작성하세요."}
                   </p>
                 </div>
               </div>
             </AccordionTrigger>
             <AccordionContent className="px-6 pb-6">
               <div className="space-y-4">
-                <Label>What is the purpose of your prompt?</Label>
+                <Label>프롬프트의 목적은 무엇인가요?</Label>
                 <Textarea
-                  placeholder="Example: Generate professional email responses to customer inquiries..."
+                  placeholder="예: 고객 문의에 대한 전문적인 이메일 답장을 작성하세요..."
                   value={purpose}
                   onChange={(e) => setPurpose(e.target.value)}
                   onBlur={handlePurposeComplete}
@@ -263,7 +588,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 />
                 {purpose.trim() && (
                   <div className="text-sm text-muted-foreground">
-                    ✓ Purpose defined - you can now proceed to Step 2
+                    ✓ 목적이 정의되었습니다. 2단계로 진행하세요.
                   </div>
                 )}
               </div>
@@ -286,9 +611,9 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   )}
                 </div>
                 <div className="text-left">
-                  <h3>Step 2: Desired Output</h3>
+                  <h3>2단계: 원하는 출력</h3>
                   <p className="text-sm text-muted-foreground">
-                    {completedSteps.has("step2") ? "Completed" : "Specify the format and style of your desired output"}
+                    {completedSteps.has("step2") ? "완료됨" : "원하는 출력 형식과 스타일을 지정하세요."}
                   </p>
                 </div>
               </div>
@@ -296,26 +621,26 @@ Please ensure the output is well-structured, clear, and meets the specified requ
             <AccordionContent className="px-6 pb-6">
               <div className="space-y-6">
                 <div>
-                  <Label className="mb-3 block">Choose output method:</Label>
+                  <Label className="mb-3 block">출력 방식을 선택하세요:</Label>
                   <RadioGroup value={outputMethod} onValueChange={handleOutputMethodChange}>
                     <div className="space-y-3">
                       <div className="flex items-center space-x-2">
                         <RadioGroupItem value="upload" id="upload" />
                         <Label htmlFor="upload" className="flex items-center space-x-2 cursor-pointer">
                           <Upload className="h-4 w-4" />
-                          <span>Upload sample file</span>
+                          <span>샘플 파일 업로드</span>
                         </Label>
                       </div>
                       <div className="flex items-center space-x-2">
                         <RadioGroupItem value="predefined" id="predefined" />
                         <Label htmlFor="predefined" className="cursor-pointer">
-                          Choose from predefined options
+                          기본 옵션에서 선택
                         </Label>
                       </div>
                       <div className="flex items-center space-x-2">
                         <RadioGroupItem value="company" id="company" />
                         <Label htmlFor="company" className="cursor-pointer">
-                          Select from company's standard document style
+                          회사 표준 문서 스타일 선택
                         </Label>
                       </div>
                     </div>
@@ -324,30 +649,182 @@ Please ensure the output is well-structured, clear, and meets the specified requ
 
                 {/* Upload File Option */}
                 {outputMethod === "upload" && (
-                  <div>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      onChange={handleFileUpload}
-                      accept=".txt,.doc,.docx,.pdf"
-                      className="hidden"
-                    />
-                    {!uploadedFile ? (
-                      <div
-                        className="border-2 border-dashed border-muted-foreground/25 rounded-lg p-8 text-center cursor-pointer hover:border-muted-foreground/50 transition-colors"
-                        onDragOver={handleDragOver}
-                        onDrop={handleDrop}
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <Upload className="h-8 w-8 mx-auto mb-2 text-muted-foreground" />
-                        <p className="text-sm text-muted-foreground">
-                          Drag and drop a sample file here, or click to browse
-                        </p>
-                        <p className="text-xs text-muted-foreground mt-1">
-                          Supported formats: .txt, .doc, .docx, .pdf
+                  <div className="space-y-6">
+                    {/* Sample File Upload */}
+                    <div>
+                      <Label className="mb-3 block">📄 샘플 파일 업로드</Label>
+                      <p className="text-sm text-muted-foreground mb-3">변환하고 싶은 원본 파일을 업로드하세요 (예: WBS_SAMPLE_2025.xlsx)</p>
+
+                      <input
+                        ref={sampleFileInputRef}
+                        type="file"
+                        onChange={handleSampleFileUpload}
+                        accept={[...uploadAccepts.extensions, ...uploadAccepts.mimeTypes].join(",")}
+                        className="hidden"
+                      />
+
+                      {!sampleFile ? (
+                        <div
+                          className="border-2 border-dashed border-blue-300 rounded-lg p-4 text-center cursor-pointer hover:border-blue-500 transition-colors"
+                          onClick={() => sampleFileInputRef.current?.click()}
+                        >
+                          <Upload className="h-5 w-5 mx-auto mb-2 text-blue-500" />
+                          <p className="text-sm text-blue-600">샘플 파일을 클릭해서 업로드하세요</p>
+                          <p className="text-xs text-muted-foreground mt-1">지원 형식: .xlsx, .pdf, .doc, .txt 등</p>
+                        </div>
+                      ) : (
+                        <div className="bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 rounded-lg p-3">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center space-x-3">
+                              <FileText className="h-4 w-4 text-blue-500" />
+                              <div>
+                                <p className="text-sm font-medium">{sampleFile.name}</p>
+                                <p className="text-xs text-muted-foreground">
+                                  {(sampleFile.size / 1024).toFixed(1)} KB · {sampleFile.format.toUpperCase()}
+                                </p>
+                              </div>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setSampleFile(null)}
+                              className="h-6 w-6 p-0"
+                            >
+                              <X className="h-3 w-3" />
+                            </Button>
+                          </div>
+                          {sampleFile.warnings.length > 0 && (
+                            <div className="mt-2 text-xs text-yellow-600 dark:text-yellow-400">
+                              {sampleFile.warnings.map((warning, index) => (
+                                <p key={index}>{warning}</p>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Template File Upload */}
+                    <div>
+                      <Label className="mb-3 block">🎯 템플릿 파일 업로드</Label>
+                      <p className="text-sm text-muted-foreground mb-3">목표 형태의 템플릿 파일을 업로드하세요 (예: wbs_template.xlsx)</p>
+
+                      <input
+                        ref={templateFileInputRef}
+                        type="file"
+                        onChange={handleTemplateFileUpload}
+                        accept={[...uploadAccepts.extensions, ...uploadAccepts.mimeTypes].join(",")}
+                        className="hidden"
+                      />
+
+                      {!templateFile ? (
+                        <div
+                          className="border-2 border-dashed border-green-300 rounded-lg p-4 text-center cursor-pointer hover:border-green-500 transition-colors"
+                          onClick={() => templateFileInputRef.current?.click()}
+                        >
+                          <Upload className="h-5 w-5 mx-auto mb-2 text-green-500" />
+                          <p className="text-sm text-green-600">템플릿 파일을 클릭해서 업로드하세요</p>
+                          <p className="text-xs text-muted-foreground mt-1">지원 형식: .xlsx, .pdf, .doc, .txt 등</p>
+                        </div>
+                      ) : (
+                        <div className="bg-green-50 dark:bg-green-950 border border-green-200 dark:border-green-800 rounded-lg p-3">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center space-x-3">
+                              <FileText className="h-4 w-4 text-green-500" />
+                              <div>
+                                <p className="text-sm font-medium">{templateFile.name}</p>
+                                <p className="text-xs text-muted-foreground">
+                                  {(templateFile.size / 1024).toFixed(1)} KB · {templateFile.format.toUpperCase()}
+                                </p>
+                              </div>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setTemplateFile(null)}
+                              className="h-6 w-6 p-0"
+                            >
+                              <X className="h-3 w-3" />
+                            </Button>
+                          </div>
+                          {templateFile.warnings.length > 0 && (
+                            <div className="mt-2 text-xs text-yellow-600 dark:text-yellow-400">
+                              {templateFile.warnings.map((warning, index) => (
+                                <p key={index}>{warning}</p>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Processing Status */}
+                    {isProcessingFile && (
+                      <div className="text-center">
+                        <p className="text-sm text-muted-foreground" aria-live="polite">
+                          파일을 처리하는 중입니다...
                         </p>
                       </div>
-                    ) : (
+                    )}
+
+                    {/* Error Display */}
+                    {uploadError && (
+                      <div className="text-center">
+                        <p className="text-sm text-red-500" role="alert">
+                          {uploadError}
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Completion Status */}
+                    {sampleFile && templateFile && (
+                      <div className="bg-muted rounded-lg p-4 text-center">
+                        <Check className="h-5 w-5 mx-auto mb-2 text-green-500" />
+                        <p className="text-sm text-green-600 font-medium">
+                          두 파일이 모두 업로드되었습니다! AI가 변환 요구사항을 분석합니다.
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Display uploaded files */}
+                    {uploadedFiles.length > 0 && (
+                      <div className="mt-4 space-y-2">
+                        <h4 className="text-sm text-muted-foreground">업로드된 파일 ({uploadedFiles.length}개)</h4>
+                        {uploadedFiles.map((file, index) => (
+                          <div key={`${file.name}-${index}`} className="bg-muted rounded-lg p-3">
+                            <div className="flex items-center justify-between">
+                              <div className="flex items-center space-x-3">
+                                <FileText className="h-4 w-4 text-muted-foreground" />
+                                <div>
+                                  <p className="text-sm">{file.name}</p>
+                                  <p className="text-xs text-muted-foreground">
+                                    {(file.size / 1024).toFixed(1)} KB · {file.format.toUpperCase()}
+                                  </p>
+                                </div>
+                              </div>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => removeFile(index)}
+                                className="h-6 w-6 p-0"
+                              >
+                                <X className="h-3 w-3" />
+                              </Button>
+                            </div>
+                            {file.warnings.length > 0 && (
+                              <div className="mt-2 text-xs text-yellow-600 dark:text-yellow-400">
+                                {file.warnings.map((warning, wIndex) => (
+                                  <p key={wIndex}>{warning}</p>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Legacy single file display - hidden but maintained for compatibility */}
+                    {false && uploadedFile && (
                       <div className="bg-muted rounded-lg p-4">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center space-x-3">
@@ -355,7 +832,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                             <div>
                               <p className="text-sm">{uploadedFile.name}</p>
                               <p className="text-xs text-muted-foreground">
-                                {(uploadedFile.size / 1024).toFixed(1)} KB
+                                {(uploadedFile.size / 1024).toFixed(1)} KB · {uploadedFile.format.toUpperCase()}
                               </p>
                             </div>
                           </div>
@@ -364,6 +841,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                             size="sm"
                             onClick={() => {
                               setUploadedFile(null);
+                              setUploadError(null);
                               setCompletedSteps(prev => {
                                 const newSet = new Set(prev);
                                 newSet.delete("step2");
@@ -371,9 +849,16 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                               });
                             }}
                           >
-                            Remove
+                            제거
                           </Button>
                         </div>
+                        {uploadedFile.warnings.length > 0 && (
+                          <div className="mt-3 text-xs text-muted-foreground space-y-1">
+                            {uploadedFile.warnings.map((warning, index) => (
+                              <p key={index}>⚠ {warning}</p>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -382,25 +867,17 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 {/* Predefined Options */}
                 {outputMethod === "predefined" && (
                   <div>
-                    <Label className="text-sm mb-2 block">Choose format:</Label>
+                    <Label className="text-sm mb-2 block">출력 형식 선택:</Label>
                     <RadioGroup value={predefinedFormat} onValueChange={handlePredefinedFormatChange}>
                       <div className="space-y-2">
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="email" id="email" />
-                          <Label htmlFor="email" className="cursor-pointer">Email</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="report" id="report" />
-                          <Label htmlFor="report" className="cursor-pointer">Report</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="summary" id="summary" />
-                          <Label htmlFor="summary" className="cursor-pointer">Summary</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="presentation" id="presentation" />
-                          <Label htmlFor="presentation" className="cursor-pointer">Presentation</Label>
-                        </div>
+                        {predefinedFormats.map((option) => (
+                          <div key={option.id} className="flex items-center space-x-2">
+                            <RadioGroupItem value={option.id} id={option.id} />
+                            <Label htmlFor={option.id} className="cursor-pointer">
+                              {option.label}
+                            </Label>
+                          </div>
+                        ))}
                       </div>
                     </RadioGroup>
                   </div>
@@ -409,17 +886,17 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 {/* Company Standards */}
                 {outputMethod === "company" && (
                   <div>
-                    <Label htmlFor="style-select" className="text-sm mb-2 block">Document style:</Label>
+                    <Label htmlFor="style-select" className="text-sm mb-2 block">문서 스타일:</Label>
                     <Select value={documentStyle} onValueChange={handleDocumentStyleChange}>
                       <SelectTrigger>
-                        <SelectValue placeholder="Select document style" />
+                        <SelectValue placeholder="문서 스타일을 선택하세요" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="professional">Professional Report</SelectItem>
-                        <SelectItem value="technical">Technical Documentation</SelectItem>
-                        <SelectItem value="marketing">Marketing Copy</SelectItem>
-                        <SelectItem value="internal">Internal Memo</SelectItem>
-                        <SelectItem value="executive">Executive Summary</SelectItem>
+                        {companyDocumentStyles.map((style) => (
+                          <SelectItem key={style.id} value={style.id}>
+                            {style.label}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                   </div>
@@ -427,7 +904,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
 
                 {completedSteps.has("step2") && (
                   <div className="text-sm text-muted-foreground">
-                    ✓ Output format selected - you can now proceed to Step 3
+                    ✓ 출력 방식이 선택되었습니다. 3단계로 진행하세요.
                   </div>
                 )}
               </div>
@@ -450,15 +927,23 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   )}
                 </div>
                 <div className="text-left">
-                  <h3>Step 3: Clarifying Q&A</h3>
+                  <h3>3단계: 추가 질문</h3>
                   <p className="text-sm text-muted-foreground">
-                    {completedSteps.has("step3") ? "All questions answered" : "Answer AI questions to refine your prompt"}
+                    {completedSteps.has("step3") ? "모든 질문에 응답했습니다." : "AI 질문에 답해 프롬프트를 구체화하세요."}
                   </p>
                 </div>
               </div>
             </AccordionTrigger>
             <AccordionContent className="px-6 pb-6">
               <div className="space-y-4 max-h-96 overflow-y-auto">
+                {/* Loading state for AI questions */}
+                {isLoadingQuestions && (
+                  <div className="text-center py-8">
+                    <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+                    <p className="text-sm text-muted-foreground">AI가 맞춤형 질문을 생성하고 있습니다...</p>
+                  </div>
+                )}
+
                 {/* Previous conversations */}
                 {aiResponses.map((response, index) => (
                   <div key={index} className="space-y-3">
@@ -467,7 +952,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                         <Bot className="h-4 w-4 text-primary" />
                       </div>
                       <div className="flex-1 bg-muted rounded-lg p-3">
-                        <p className="text-sm">{aiQuestions[index]}</p>
+                        <p className="text-sm">{aiQuestions[index]?.text || '질문을 불러오는 중...'}</p>
                       </div>
                     </div>
                     <div className="flex items-start space-x-3 justify-end">
@@ -482,19 +967,24 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 ))}
 
                 {/* Current question */}
-                {currentQuestion < aiQuestions.length && !completedSteps.has("step3") && (
+                {currentQuestion < aiQuestions.length && !completedSteps.has("step3") && !isLoadingQuestions && (
                   <div className="space-y-3">
                     <div className="flex items-start space-x-3">
                       <div className="w-8 h-8 bg-primary/10 rounded-full flex items-center justify-center flex-shrink-0">
                         <Bot className="h-4 w-4 text-primary" />
                       </div>
                       <div className="flex-1 bg-muted rounded-lg p-3">
-                        <p className="text-sm">{aiQuestions[currentQuestion]}</p>
+                        <p className="text-sm">{aiQuestions[currentQuestion]?.text}</p>
+                        {promptMateAI.isAIEnabled() && (
+                          <p className="text-xs text-muted-foreground mt-1">
+                            🤖 AI 생성 질문 ({currentQuestion + 1}/{aiQuestions.length})
+                          </p>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-end space-x-3">
                       <Textarea
-                        placeholder="Enter your response..."
+                        placeholder="답변을 입력하세요..."
                         value={userResponse}
                         onChange={(e) => setUserResponse(e.target.value)}
                         className="flex-1"
@@ -507,14 +997,22 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   </div>
                 )}
 
+                {/* AI questions not available */}
+                {!isLoadingQuestions && aiQuestions.length === 0 && completedSteps.has("step2") && (
+                  <div className="text-center py-8 text-muted-foreground">
+                    <MessageSquare className="h-8 w-8 mx-auto mb-2" />
+                    <p>2단계를 완료하면 맞춤형 질문이 생성됩니다.</p>
+                  </div>
+                )}
+
                 {/* Completed state */}
                 {completedSteps.has("step3") && (
                   <div className="text-center py-4">
                     <div className="w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-2">
                       <CheckCircle className="h-6 w-6 text-green-600" />
                     </div>
-                    <p className="text-sm text-muted-foreground">All questions answered!</p>
-                    <p className="text-sm text-muted-foreground mt-1">✓ You can now proceed to Step 4</p>
+                    <p className="text-sm text-muted-foreground">모든 질문에 답했습니다!</p>
+                    <p className="text-sm text-muted-foreground mt-1">✓ 이제 4단계로 이동하세요.</p>
                   </div>
                 )}
               </div>
@@ -537,9 +1035,9 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                   )}
                 </div>
                 <div className="text-left">
-                  <h3>Step 4: Final Prompt</h3>
+                  <h3>4단계: 최종 프롬프트</h3>
                   <p className="text-sm text-muted-foreground">
-                    {completedSteps.has("step4") ? "Prompt ready for use" : "Review and edit your generated prompt"}
+                    {completedSteps.has("step4") ? "프롬프트가 준비되었습니다." : "생성된 프롬프트를 검토하고 수정하세요."}
                   </p>
                 </div>
               </div>
@@ -549,7 +1047,7 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                 {generatedPrompt ? (
                   <>
                     <div className="flex items-center justify-between">
-                      <Label>Your Generated Prompt</Label>
+                      <Label>생성된 프롬프트</Label>
                       <Button
                         variant="outline"
                         size="sm"
@@ -558,12 +1056,12 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                         {isEditingPrompt ? (
                           <>
                             <Check className="h-4 w-4 mr-2" />
-                            Done Editing
+                            편집 완료
                           </>
                         ) : (
                           <>
                             <Edit3 className="h-4 w-4 mr-2" />
-                            Edit
+                            편집
                           </>
                         )}
                       </Button>
@@ -576,17 +1074,82 @@ Please ensure the output is well-structured, clear, and meets the specified requ
                     />
                     <div className="flex justify-end space-x-2">
                       <Button variant="outline" onClick={() => onNavigate('home')}>
-                        Save Prompt
+                        프롬프트 저장
                       </Button>
-                      <Button onClick={handleAcceptPrompt}>
-                        Accept & Test Prompt
+                      <Button
+                        onClick={handleAcceptPrompt}
+                        disabled={isExecutingPrompt}
+                      >
+                        {isExecutingPrompt ? (
+                          <>
+                            <div className="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin mr-2"></div>
+                            테스트 중...
+                          </>
+                        ) : (
+                          <>
+                            승인하고 테스트하기
+                          </>
+                        )}
                       </Button>
                     </div>
+
+                    {/* Prompt Execution Result */}
+                    {showExecutionResult && (
+                      <div className="mt-6 p-4 border rounded-lg bg-muted/50">
+                        <div className="flex items-center justify-between mb-3">
+                          <Label className="text-sm font-medium">🎯 프롬프트 실행 결과</Label>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setShowExecutionResult(false)}
+                          >
+                            ✕
+                          </Button>
+                        </div>
+
+                        {isExecutingPrompt ? (
+                          <div className="text-center py-8">
+                            <div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+                            <p className="text-sm text-muted-foreground">
+                              {promptMateAI.isAIEnabled() ? 'AI가 프롬프트를 실행하고 있습니다...' : '프롬프트를 실행하고 있습니다...'}
+                            </p>
+                          </div>
+                        ) : executionResult ? (
+                          <div className="space-y-3">
+                            <div className="bg-background p-4 rounded border max-h-96 overflow-y-auto">
+                              <pre className="whitespace-pre-wrap text-sm font-mono">
+                                {executionResult}
+                              </pre>
+                            </div>
+                            <div className="flex justify-end">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => navigator.clipboard.writeText(executionResult)}
+                              >
+                                📋 결과 복사
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-center py-4 text-muted-foreground">
+                            실행 결과가 여기에 표시됩니다.
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </>
+                ) : isGeneratingPrompt ? (
+                  <div className="text-center py-8">
+                    <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+                    <p className="text-sm text-muted-foreground">
+                      {promptMateAI.isAIEnabled() ? 'AI가 맞춤형 프롬프트를 생성하고 있습니다...' : '프롬프트를 생성하고 있습니다...'}
+                    </p>
+                  </div>
                 ) : (
                   <div className="text-center py-8 text-muted-foreground">
                     <Edit3 className="h-8 w-8 mx-auto mb-2" />
-                    <p>Complete the previous steps to generate your prompt</p>
+                    <p>이전 단계를 완료하면 프롬프트가 생성됩니다.</p>
                   </div>
                 )}
               </div>
